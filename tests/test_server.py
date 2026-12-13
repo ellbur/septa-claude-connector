@@ -1119,6 +1119,49 @@ def test_bus_schedule_without_a_direct_bus():
     assert "K" in r["routes_at_origin"].split(", ") and r["routes_at_destination"]
 
 
+def test_bus_schedule_without_destination_lists_every_bus():
+    r = call("bus_schedule", {"from_stop": "15th and Market", "date": next_weekday(2).isoformat(),
+                              "depart_after": "17:00", "depart_before": "18:00", "max_results": 5})
+    assert r["from"] == "15th St & Market St" and len(r["departures"]) == 5
+    assert all(d["route"] and d["toward"] and d["board_stop_id"] for d in r["departures"])
+    assert sum(b["buses"] for b in r["by_route"]) == 5 + r["more_available"]
+    # Only the overnight (Owl) routes have no bus at rush hour, and get their next one.
+    assert {s["route_label"] for s in r["later_service"]} == {b["route_label"] for b in r["by_route"] if not b["buses"]}
+    assert all("OWL" in s["route_label"] for s in r["later_service"])
+
+
+def _weekday_only_corner(feed, sunday: date, wednesday: date):
+    """A corner whose buses all run on weekdays but none on Sundays, and its route."""
+    sun, wed = feed.services_on(sunday), feed.services_on(wednesday)
+    sunday_stops, weekday_route = set(), {}
+    for p, ti in enumerate(feed.st_trip):
+        sid = feed.trips[ti].service_id
+        if sid in sun:
+            sunday_stops.add(feed.st_stop[p])
+        elif sid in wed:
+            weekday_route.setdefault(feed.st_stop[p], feed.trips[ti].route_id)
+    for c in feed.corners:
+        if len(c.routes) == 1 and all(s in weekday_route and s not in sunday_stops for s in c.stops):
+            return c, weekday_route[c.stops[0]]
+    pytest.skip("every bus stop has Sunday service")
+
+
+def test_route_without_service_today_says_when_it_next_runs(monkeypatch):
+    sunday = next_weekday(6)
+    corner, route = _weekday_only_corner(server.feeds.get(sunday, "bus"), sunday, sunday + timedelta(days=3))
+    monday = (sunday + timedelta(days=1)).isoformat()
+    r = call("bus_schedule", {"from_stop": f"stop {corner.stop_id}", "date": sunday.isoformat()})
+    feed = server.feeds.get(sunday, "bus")
+    assert r["departures"] == [] and r["by_route"] == [{"route_label": feed.route_label(route), "buses": 0}]
+    assert "in any direction" in r["note"]
+    assert r["later_service"] and all(s["next_bus_date"] == monday for s in r["later_service"])
+    assert all("Sun" not in s["runs_here"] and "every day" not in s["runs_here"] for s in r["later_service"])
+
+    monkeypatch.setattr(server, "now", lambda: datetime.combine(sunday, dtime(12, 0), server.TZ))
+    r = call("bus_departures", {"stop": f"stop {corner.stop_id}"})
+    assert r["departures"] == [] and r["later_service"][0]["next_bus_date"] == monday
+
+
 def test_bus_departures_with_live_delays(monkeypatch):
     day = next_weekday(2)
     monkeypatch.setattr(server, "now", lambda: datetime.combine(day, dtime(8, 0), server.TZ))

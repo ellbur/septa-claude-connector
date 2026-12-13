@@ -85,7 +85,10 @@ the trolleys T1-T5, G1, D1, D2; and the M1 Norristown High Speed Line) and buses
   westbound buses"). Tell riders the corner when they ask where to wait. It's worked out
   from stop coordinates and the way buses run; if it's missing, say you can't tell.
   bus_schedule only finds buses that go directly; for a trip that needs a change, plan
-  the legs separately via a corner both routes serve.
+  the legs separately via a corner both routes serve. Without to_stop, bus_schedule lists
+  every bus from a stop that day in every direction; use it to check whether a route runs
+  at a stop at all (some routes skip stops or branches on weekends), not a guessed
+  destination. When a route has no bus, later_service gives its next one and its days.
 All times are America/New_York local time. Not covered: NJ Transit, PATCO and Amtrak.
 """
 
@@ -1476,7 +1479,7 @@ def find_bus_stop(query: str, route: str | None = None) -> dict:
 @mcp.tool(annotations=READ_ONLY)
 async def bus_schedule(
     from_stop: str,
-    to_stop: str,
+    to_stop: str | None = None,
     date: str = "today",
     depart_after: str | None = None,
     depart_before: str | None = None,
@@ -1484,11 +1487,14 @@ async def bus_schedule(
     max_results: int = 20,
 ) -> dict:
     """Scheduled SEPTA buses (and trackless trolleys) from one stop to another on a given
-    day, on routes that go directly between them.
+    day, on routes that go directly between them; or, without to_stop, every bus leaving
+    from_stop that day, in every direction.
 
     Args:
         from_stop / to_stop: Cross streets in either order ("Broad and Olney"), or the stop
-            number on the sign ("stop 10266").
+            number on the sign ("stop 10266"). Leave out to_stop to list every bus from
+            from_stop (with route and toward), plus by_route: how many buses each route
+            and direction runs from the stop in the window, 0 for a route that doesn't.
         date: "today", "tomorrow", a weekday name, or YYYY-MM-DD.
         depart_after / depart_before: Departure window, e.g. "07:00" or "7:30 AM". Defaults
             to now (or start of day) through the end of the service day.
@@ -1498,7 +1504,9 @@ async def bus_schedule(
 
     board_at is the intersection; board_stop is the stop there the bus leaves from,
     board_stop_where which corner it's on, and board_stop_id the number on its sign. Doesn't plan trips
-    that change buses: without a direct bus it lists the routes at each end. For the next
+    that change buses: without a direct bus it lists the routes at each end. When a route
+    runs no bus in the window, later_service gives its next scheduled bus from the stop
+    (or next_trip, to to_stop) within a week, and the days it runs there. For the next
     buses with live delays, use bus_departures.
     """
     return await anyio.to_thread.run_sync(
@@ -1517,13 +1525,15 @@ def _bus_schedule(from_stop, to_stop, date, depart_after, depart_before, route, 
         return {"error": str(e)}
     try:
         origin = feed.resolve_stop(from_stop, routes)
-        dest = feed.resolve_stop(to_stop, routes)
+        dest = feed.resolve_stop(to_stop, routes) if to_stop else None
     except (StationNotFound, AmbiguousStation) as e:
         return _station_error(e)
+    ws, we = _window(day, after, before)
+    if dest is None:
+        return _bus_stop_schedule(feed, origin, day, ws, we, routes, max_results)
     if origin.stop_id == dest.stop_id:
         return {"error": "Origin and destination are the same stop."}
 
-    ws, we = _window(day, after, before)
     result = _schedule_header(feed, origin, dest, day, ws, we)
     rides = feed.rides(origin, dest, ws, we, routes)
     result["trips"] = [bus.ride_to_dict(feed, r, day) for r in rides[:max_results]]
@@ -1534,8 +1544,13 @@ def _bus_schedule(from_stop, to_stop, date, depart_after, depart_before, route, 
         if shared:
             result["note"] = (
                 f"Routes {feed.routes_label(shared)} serve both stops, but no bus goes from "
-                f"{origin.name} to {dest.name} in this window."
+                f"{origin.name} to {dest.name} in this window. later_service lists every "
+                f"bus route's next bus from {origin.name}, whatever its destination."
             )
+            nxt = _next_bus_ride(origin, dest, shared, we)
+            if nxt:
+                result["next_trip"] = nxt
+            result["later_service"] = _bus_service_ahead(feed, origin, shared, we)
             result.update(_bus_alerts(feed, shared))
         else:
             result["note"] = (
@@ -1544,6 +1559,167 @@ def _bus_schedule(from_stop, to_stop, date, depart_after, depart_before, route, 
             )
             result["routes_at_origin"] = feed.routes_label(origin.routes)
             result["routes_at_destination"] = feed.routes_label(dest.routes)
+    result["schedule_source"] = feed.summary()
+    return result
+
+
+_DAY_ABBR = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+_AHEAD_DAYS = 7
+
+
+def _days_label(days: set[int]) -> str:
+    """Weekdays (0 = Monday) as riders say them: "every day", "weekdays (Mon-Fri)", "Sat, Sun"."""
+    if not days:
+        return "no days"
+    if len(days) == 7:
+        return "every day"
+    named = {frozenset(range(5)): "weekdays (Mon-Fri)", frozenset({5, 6}): "weekends (Sat, Sun)",
+             frozenset(range(6)): "Mon-Sat"}
+    return named.get(frozenset(days)) or ", ".join(_DAY_ABBR[d] for d in sorted(days))
+
+
+def _fmt_when(dt: datetime) -> str:
+    return f"{_DAY_ABBR[dt.weekday()]} {dt.strftime('%b')} {dt.day}, {fmt_time(dt)}"
+
+
+def _same_corner(feed, corner):
+    """corner (from another day's feed) in feed, by its stop numbers; None if it's gone."""
+    i = feed.stop_index.get(corner.stop_id)
+    return feed.corners[feed.corner_of[i]] if i is not None else None
+
+
+def _days_ahead(start: datetime):
+    """(day, its feed, window start, window end) for each calendar day from start's through
+    _AHEAD_DAYS days on, each from start (on the first) or midnight to the next midnight."""
+    for k in range(_AHEAD_DAYS + 1):
+        d = start.date() + timedelta(days=k)
+        try:
+            f = _bus_feed(d)
+        except (FeedUnavailable, RuntimeError):
+            return
+        ds = datetime.combine(d, dtime(0, 0), TZ)
+        yield d, f, max(start, ds), ds + timedelta(days=1)
+
+
+def _bus_service_ahead(feed, corner, routes: set[str], after: datetime) -> list[dict]:
+    """For each of these routes at corner, in each direction: its next scheduled bus from
+    the corner after `after` (looking a week ahead) and the days of the next week it runs
+    there; routes with no bus there all week are listed as such."""
+    found: dict[tuple[str, str], dict] = {}
+    for d, f, ws, we in _days_ahead(after):
+        c = _same_corner(f, corner)
+        if c is None:
+            continue
+        for dt, ti, p in f.departures(c, ws, we, routes):
+            if dt.date() != d:
+                continue
+            trip = f.trips[ti]
+            key = (trip.route_id, f.toward(ti))
+            e = found.get(key)
+            if e is None:
+                e = found[key] = {
+                    "route": f.routes.get(trip.route_id, {}).get("route_short_name") or trip.route_id,
+                    "route_label": f.route_label(trip.route_id),
+                    "toward": key[1],
+                    "next_bus": _fmt_when(dt),
+                    "next_bus_date": d.isoformat(),
+                    "board_stop_id": f.stop_rows[f.st_stop[p]]["stop_id"],
+                    "_days": set(),
+                }
+            if d > after.date():  # whole days only
+                e["_days"].add(d.weekday())
+    first, last = after.date() + timedelta(days=1), after.date() + timedelta(days=_AHEAD_DAYS)
+    span = f"{first.strftime('%b')} {first.day}-{last.strftime('%b') + ' ' if last.month != first.month else ''}{last.day}"
+    out = []
+    for e in sorted(found.values(), key=lambda e: (bus._route_order(e["route"]), e["next_bus_date"])):
+        e["runs_here"] = f"{_days_label(e.pop('_days'))}, judging by {span}"
+        out.append({"summary": f"{e['route_label']} toward {e['toward']}: next bus {e['next_bus']}; "
+                               f"runs here {e['runs_here']}.", **e})
+    served = {k[0] for k in found}
+    for r in sorted(routes - served, key=lambda r: bus._route_order(feed.routes.get(r, {}).get("route_short_name") or r)):
+        if r in corner.routes:
+            label = feed.route_label(r)
+            out.append({"summary": f"{label}: no scheduled bus from this stop in the next {_AHEAD_DAYS} days.",
+                        "route_label": label, "next_bus": None})
+    return out
+
+
+def _next_bus_ride(origin, dest, routes: set[str], after: datetime) -> dict | None:
+    """The first direct bus from origin to dest after `after`, looking a week ahead."""
+    for d, f, ws, we in _days_ahead(after):
+        o, t = _same_corner(f, origin), _same_corner(f, dest)
+        if o is None or t is None:
+            continue
+        rides = f.rides(o, t, ws, we, routes)
+        if rides:
+            r = bus.ride_to_dict(f, rides[0])
+            r["date"] = rides[0].depart_dt.date().isoformat()
+            r["weekday"] = WEEKDAYS[rides[0].depart_dt.weekday()].capitalize()
+            r["summary"] = f"{r['weekday']} {r['date']}: {r['summary']}"
+            return r
+    return None
+
+
+def _bus_departure_dict(feed, ti: int, p: int, sched: datetime, query_date: date | None = None) -> dict:
+    trip = feed.trips[ti]
+    stop_index = feed.st_stop[p]
+    d = {
+        "route": feed.routes.get(trip.route_id, {}).get("route_short_name") or trip.route_id,
+        "route_label": feed.route_label(trip.route_id),
+        "toward": feed.toward(ti),
+        "board_stop": feed.stop_name(stop_index),
+        "board_stop_id": feed.stop_rows[stop_index]["stop_id"],
+        "scheduled": fmt_time_on(sched, query_date),
+    }
+    where = feed.where(stop_index)
+    if where:
+        d["board_stop_where"] = where
+    return d
+
+
+def _bus_stop_schedule(feed, corner, day: date, ws: datetime, we: datetime, routes, max_results: int) -> dict:
+    """bus_schedule without a destination: every bus leaving corner in the window."""
+    result: dict = {
+        "from": corner.name,
+        "routes": feed.routes_label(corner.routes & routes if routes else corner.routes),
+        "date": day.isoformat(),
+        "weekday": WEEKDAYS[day.weekday()].capitalize(),
+        "window": _fmt_window(ws, we),
+    }
+    vs, ve = feed.feed_range()
+    if vs and ve and not (vs <= day <= ve):
+        result["warning"] = (
+            f"{day.isoformat()} is outside the published schedule ({vs.isoformat()} to "
+            f"{ve.isoformat()}); results may be empty or inaccurate."
+        )
+    deps = feed.departures(corner, ws, we, routes)
+    by_route: dict[tuple[str, str], list[datetime]] = {}
+    out = []
+    for sched, ti, p in deps:
+        d = _bus_departure_dict(feed, ti, p, sched, day)
+        by_route.setdefault((feed.trips[ti].route_id, d["toward"]), []).append(sched)
+        out.append({"summary": f"{d['route_label']} toward {d['toward']} leaves at {d['scheduled']}.", **d})
+    result["departures"] = out[:max_results]
+    if len(out) > max_results:
+        result["more_available"] = len(out) - max_results
+    wanted = corner.routes & routes if routes else corner.routes
+    summary = []
+    for (r, toward), times in sorted(by_route.items(), key=lambda kv: (bus._route_order(feed.routes.get(kv[0][0], {}).get("route_short_name") or kv[0][0]), kv[0][1])):
+        summary.append({"route_label": feed.route_label(r), "toward": toward, "buses": len(times),
+                        "first": fmt_time_on(times[0], day), "last": fmt_time_on(times[-1], day)})
+    idle = wanted - {r for r, _ in by_route}
+    for r in sorted(idle, key=lambda r: bus._route_order(feed.routes.get(r, {}).get("route_short_name") or r)):
+        summary.append({"route_label": feed.route_label(r), "buses": 0})
+    result["by_route"] = summary
+    if idle:
+        names = ", ".join(feed.route_label(r) for r in sorted(idle))
+        result["note"] = (
+            f"No {names} buses leave {corner.name} in this window, in any direction: this lists "
+            "every scheduled bus from the stop, whatever its destination. later_service gives "
+            "each route's next bus here and the days it runs here."
+        )
+        result["later_service"] = _bus_service_ahead(feed, corner, idle, we)
+        result.update(_bus_alerts(feed, idle))
     result["schedule_source"] = feed.summary()
     return result
 
@@ -1592,18 +1768,7 @@ async def bus_departures(stop: str, route: str | None = None, count: int = 10) -
         expected = sched + timedelta(minutes=late) if late is not None else sched
         if expected < current - timedelta(minutes=1):
             continue
-        stop_index = feed.st_stop[p]
-        d = {
-            "route": feed.routes.get(trip.route_id, {}).get("route_short_name") or trip.route_id,
-            "route_label": feed.route_label(trip.route_id),
-            "toward": feed.toward(ti),
-            "board_stop": feed.stop_name(stop_index),
-            "board_stop_id": feed.stop_rows[stop_index]["stop_id"],
-            "scheduled": fmt_time(sched),
-        }
-        where = feed.where(stop_index)
-        if where:
-            d["board_stop_where"] = where
+        d = _bus_departure_dict(feed, ti, p, sched)
         if v:
             d["status"] = realtime.late_status(late) or "running, no delay estimate"
             if late:
@@ -1620,7 +1785,14 @@ async def bus_departures(stop: str, route: str | None = None, count: int = 10) -
     out.sort(key=lambda x: x[0])
     result["departures"] = [d for _, d in out[:count]]
     if not result["departures"]:
-        result["note"] = "No buses from this stop in the next six hours."
+        wanted = corner.routes & routes if routes else corner.routes
+        result["note"] = (
+            "No buses from this stop in the next six hours. later_service gives each route's "
+            "next scheduled bus here and the days it runs here."
+        )
+        result["later_service"] = await anyio.to_thread.run_sync(
+            _bus_service_ahead, feed, corner, wanted, current + timedelta(hours=6)
+        )
         result.update(await anyio.to_thread.run_sync(_bus_alerts, feed, routes or corner.routes))
     vs, ve = feed.feed_range()
     if vs and ve and not (vs <= current.date() <= ve):
