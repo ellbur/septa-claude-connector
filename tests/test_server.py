@@ -1112,6 +1112,24 @@ def test_bus_schedule_direct():
     assert t["duration_min"] > 0 and t["stops"] >= 1
 
 
+def test_bus_schedule_says_whether_other_destinations_have_more():
+    day = next_weekday(2)
+    a, b = _route_42_stops(bus_feed(), day)
+    args = {"from_stop": f"stop {a}", "date": day.isoformat(), "depart_after": "07:00", "depart_before": "09:00"}
+    every = call("bus_schedule", {**args, "max_results": 500})
+    r = call("bus_schedule", {**args, "to_stop": f"stop {b}", "max_results": 500})
+    other = r["other_buses_from_origin"]
+    assert len(r["trips"]) + other["count"] == len(every["departures"])
+    if other["count"]:
+        assert sum(x["buses"] for x in other["by_route"]) == other["count"] and "Leave out to_stop" in other["summary"]
+    # At night nothing leaves, so no other destination would find a bus either.
+    night = call("bus_schedule", {**args, "to_stop": f"stop {b}", "route": "42",
+                                  "depart_after": "02:00", "depart_before": "02:30"})
+    if not night["trips"]:
+        assert night["other_buses_from_origin"]["count"] == 0
+        assert "would show no more times" in night["other_buses_from_origin"]["summary"]
+
+
 def test_bus_schedule_without_a_direct_bus():
     r = call("bus_schedule", {"from_stop": "Germantown and Chelten", "to_stop": "Broad and Erie",
                               "date": next_weekday(2).isoformat(), "depart_after": "08:00", "depart_before": "09:00"})

@@ -1504,7 +1504,10 @@ async def bus_schedule(
 
     board_at is the intersection; board_stop is the stop there the bus leaves from,
     board_stop_where which corner it's on, and board_stop_id the number on its sign. Doesn't plan trips
-    that change buses: without a direct bus it lists the routes at each end. When a route
+    that change buses: without a direct bus it lists the routes at each end.
+    other_buses_from_origin counts the buses leaving from_stop in the window that don't go
+    to to_stop, by route and direction; count 0 means no other destination would show
+    more times. When a route
     runs no bus in the window, later_service gives its next scheduled bus from the stop
     (or next_trip, to to_stop) within a week, and the days it runs there. For the next
     buses with live delays, use bus_departures.
@@ -1539,6 +1542,7 @@ def _bus_schedule(from_stop, to_stop, date, depart_after, depart_before, route, 
     result["trips"] = [bus.ride_to_dict(feed, r, day) for r in rides[:max_results]]
     if len(rides) > max_results:
         result["more_available"] = len(rides) - max_results
+    result["other_buses_from_origin"] = _other_buses(feed, origin, dest, rides, ws, we, routes)
     if not rides:
         shared = origin.routes & dest.routes
         if shared:
@@ -1658,6 +1662,35 @@ def _next_bus_ride(origin, dest, routes: set[str], after: datetime) -> dict | No
             r["summary"] = f"{r['weekday']} {r['date']}: {r['summary']}"
             return r
     return None
+
+
+def _other_buses(feed, origin, dest, rides, ws: datetime, we: datetime, routes) -> dict:
+    """The buses leaving origin in the window that don't go to dest, by route and direction,
+    so the agent knows whether another destination (or none) would find more."""
+    taken = {(r.trip, r.board) for r in rides}
+    counts: dict[tuple[str, str], int] = {}
+    for _, ti, p in feed.departures(origin, ws, we, routes):
+        if (ti, p) not in taken:
+            key = (feed.trips[ti].route_id, feed.toward(ti))
+            counts[key] = counts.get(key, 0) + 1
+    scope = (", ".join(feed.route_label(r) for r in sorted(routes)) + " ") if routes else ""
+    total = sum(counts.values())
+    if not total:
+        if rides:
+            text = f"Every {scope}bus leaving {origin.name} in this window is listed in trips"
+        else:
+            text = f"No {scope}bus leaves {origin.name} in this window, in any direction"
+        return {"count": 0, "summary": text + ": a different destination, or none, would show no more times."}
+    by_route = [
+        {"route_label": feed.route_label(r), "toward": toward, "buses": n}
+        for (r, toward), n in sorted(counts.items(), key=lambda kv: (
+            bus._route_order(feed.routes.get(kv[0][0], {}).get("route_short_name") or kv[0][0]), kv[0][1]))
+    ]
+    listed = "; ".join(f"{b['route_label']} toward {b['toward']}: {b['buses']}" for b in by_route)
+    return {"count": total, "by_route": by_route, "summary": (
+        f"{total} other {scope}buses leave {origin.name} in this window but don't reach {dest.name} "
+        f"({listed}). Leave out to_stop to list them."
+    )}
 
 
 def _bus_departure_dict(feed, ti: int, p: int, sched: datetime, query_date: date | None = None) -> dict:
